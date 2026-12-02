@@ -1,0 +1,3 @@
+sample,mean_surprisal_bits,expected_curveballs,actual_curveballs
+2026 regular season (5-fold CV by game),1.813681763383322,NA,NA
+2026 WC Game 1,2.200014228714575,13.094503801375136,32
