@@ -1,0 +1,647 @@
+---
+title: "Schlittler Project Visuals 2"
+output: pdf_document
+date: "2026-12-01"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+pkgs <- c("ggplot2", "dplyr", "tidyr", "readr", "purrr", "scales",
+          "patchwork", "ggrepel", "nnet")
+missing <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing)) install.packages(missing, repos = "https://cloud.r-project.org")
+suppressPackageStartupMessages({
+  library(ggplot2); library(dplyr); library(tidyr); library(readr)
+  library(purrr); library(scales); library(patchwork); library(ggrepel)
+})
+
+# Work from the folder this script lives in, however it was launched
+# (Rscript, RStudio "Source", or source("path/to/script.R")).
+script_dir <- tryCatch({
+  args <- commandArgs(trailingOnly = FALSE)
+  f <- sub("^--file=", "", args[grep("^--file=", args)])
+  if (length(f)) dirname(normalizePath(f))
+  else if (!is.null(sys.frames()[[1]]$ofile)) dirname(normalizePath(sys.frames()[[1]]$ofile))
+  else if (requireNamespace("rstudioapi", quietly = TRUE) && rstudioapi::isAvailable())
+    dirname(normalizePath(rstudioapi::getActiveDocumentContext()$path))
+  else getwd()
+}, error = function(e) getwd())
+if (nzchar(script_dir) && dir.exists(script_dir)) setwd(script_dir)
+message("Working folder: ", getwd())
+
+OUT_DIR <- "output"
+dir.create(OUT_DIR, showWarnings = FALSE)
+if (file.access(OUT_DIR, 2) != 0)
+  stop("R can't write to ", normalizePath(OUT_DIR), ". Move the project to a folder you own ",
+       "(e.g. Documents) and make sure it isn't open/locked by another app or a cloud sync.")
+set.seed(2026)
+
+# Custom Stuff model (Section 6) downloads ~2 weeks of league data from Savant.
+RUN_CUSTOM_STUFF_MODEL <- as.logical(Sys.getenv("SCHLITTLER_STUFF_MODEL", "FALSE"))
+LEAGUE_WINDOW <- c("2026-08-01", "2026-08-14")
+SCHLITTLER_ID <- 693645
+
+PITCH_COLORS <- c(FF = "#0C2340", SI = "#009E73", FC = "#56B4E9",
+                  CU = "#E69F00", SL = "#CC79A7")
+PITCH_NAMES  <- c(FF = "4-Seam", SI = "Sinker", FC = "Cutter",
+                  CU = "Curveball", SL = "Slider")
+GAME_COLORS  <- c("2025 WC Game 3" = "#8C8C8C",
+                  "2026 Regular Season" = "#0C2340",
+                  "2026 WC Game 1" = "#E69F00")
+SRC <- "Data: MLB Statcast via Baseball Savant; FanGraphs"
+
+theme_portfolio <- function() {
+  theme_minimal(base_size = 12) +
+    theme(plot.title = element_text(face = "bold", size = 15),
+          plot.subtitle = element_text(color = "grey30", size = 11),
+          plot.caption = element_text(color = "grey45", size = 8, hjust = 0),
+          plot.title.position = "plot", plot.caption.position = "plot",
+          panel.grid.minor = element_blank(),
+          legend.position = "top", legend.title = element_blank(),
+          strip.text = element_text(face = "bold"))
+}
+save_plot <- function(p, name, w = 10, h = 6.5) {
+  ggsave(file.path(OUT_DIR, name), p, width = w, height = h, dpi = 300, bg = "white")
+  message("saved ", name)
+}
+
+# ---- 1. Data ----------------------------------------------------------------
+find_file <- function(f) {
+  hit <- c(file.path("data", f), f)
+  hit <- hit[file.exists(hit)]
+  if (!length(hit)) stop("Can't find ", f, " in ./data or the working directory")
+  hit[1]
+}
+read_raw <- function(f, label) {
+  # Read as text so files with differently typed empty columns can be stacked
+  read_csv(find_file(f), col_types = cols(.default = col_character())) |>
+    mutate(game_label = label)
+}
+statcast <- bind_rows(read_raw("schlittler_2025_alwc.csv", "2025 WC Game 3"),
+                      read_raw("schlittler_2026_alwc.csv", "2026 WC Game 1"),
+                      read_raw("schlittler_2026_reg.csv",  "2026 Regular Season")) |>
+  type_convert(guess_integer = TRUE, col_types = cols(game_date = col_date())) |>
+  filter(!is.na(pitch_type), pitch_type != "PO") |>
+  arrange(game_date, at_bat_number, pitch_number) |>
+  mutate(opponent = ifelse(inning_topbot == "Top", away_team, home_team))
+
+wc25 <- filter(statcast, game_label == "2025 WC Game 3")
+wc26 <- filter(statcast, game_label == "2026 WC Game 1")
+reg  <- filter(statcast, game_label == "2026 Regular Season")
+
+# Sanity checks against published figures (MLB.com, FanGraphs, Savant)
+stopifnot(nrow(wc26) == 117, sum(wc26$pitch_type == "CU") == 32,
+          nrow(wc25) == 107, sum(wc25$pitch_type %in% c("FF", "SI", "FC")) == 96,
+          n_distinct(reg$game_pk) == 33)
+
+# Every start vs Boston: 2026 regular season + both Wild Card starts
+vs_bos <- bind_rows(
+  reg |> filter(opponent == "BOS") |>
+    mutate(start_label = paste0("2026 RS ", format(as.Date(game_date), "%m/%d"))),
+  wc25 |> mutate(start_label = "2025 WC G3"),
+  wc26 |> mutate(start_label = "2026 WC G1")) |>
+  arrange(game_date, at_bat_number, pitch_number) |>
+  relocate(start_label, game_label)
+# Save next to the input CSVs; fall back to ./output if that folder is read-only
+bos_path <- file.path(dirname(find_file("schlittler_2026_reg.csv")), "schlittler_vs_bos_all.csv")
+ok <- tryCatch({ write_csv(vs_bos, bos_path); TRUE }, error = function(e) FALSE)
+if (!ok) { bos_path <- file.path(OUT_DIR, "schlittler_vs_bos_all.csv"); write_csv(vs_bos, bos_path) }
+message("Wrote ", normalizePath(bos_path))
+message(sprintf("schlittler_vs_bos_all.csv: %d starts, %d pitches",
+                n_distinct(vs_bos$game_pk), nrow(vs_bos)))
+
+# FanGraphs Stuff+ and PitchingBot grades by pitch (from his FanGraphs page)
+fg_stuff <- tribble(
+  ~season, ~model,                     ~FF, ~SI, ~FC, ~SL, ~CU, ~overall,
+  2025,    "Stuff+",                   103,  94, 120, 124, 106, 110,
+  2026,    "Stuff+",                   120, 110, 107, 112, 110, 113,
+  2025,    "PitchingBot stuff grade",   55,  52,  69,  56,  44,  51,
+  2026,    "PitchingBot stuff grade",   59,  63,  65,  56,  62,  56)
+
+# ---- 2. Feature engineering ---------------------------------------------------
+SWINGS <- c("swinging_strike", "swinging_strike_blocked", "foul", "foul_tip",
+            "foul_bunt", "hit_into_play", "missed_bunt", "bunt_foul_tip")
+WHIFFS <- c("swinging_strike", "swinging_strike_blocked", "missed_bunt")
+
+add_features <- function(d) {
+  d |>
+    group_by(game_pk, at_bat_number) |>
+    mutate(prev_pitch = lag(as.character(pitch_type), default = "none")) |>
+    ungroup() |>
+    mutate(
+      pitch_type = factor(pitch_type, levels = names(PITCH_COLORS)),
+      count = paste0(balls, "-", strikes),
+      count_state = factor(case_when(
+        balls == 0 & strikes == 0 ~ "0-0",
+        strikes > balls           ~ "Pitcher ahead",
+        balls > strikes           ~ "Pitcher behind",
+        TRUE                      ~ "Even"),
+        levels = c("0-0", "Pitcher ahead", "Even", "Pitcher behind")),
+      two_strikes = strikes == 2,
+      tto = factor(pmin(n_thruorder_pitcher, 3), levels = 1:3,
+                   labels = c("1st time", "2nd time", "3rd+ time")),
+      swing = description %in% SWINGS,
+      whiff = description %in% WHIFFS,
+      called_strike = description == "called_strike",
+      csw = whiff | called_strike,
+      ivb_in = pfx_z * 12,
+      hb_in  = -pfx_x * 12,                      # + = arm side for a RHP
+      vy_f   = -sqrt(vy0^2 - 2 * ay * (50 - 17/12)),
+      vz_f   = vz0 + az * (vy_f - vy0) / ay,
+      vaa    = -atan(vz_f / vy_f) * 180 / pi)
+}
+wc25 <- add_features(wc25); wc26 <- add_features(wc26)
+reg  <- add_features(reg);  vs_bos <- add_features(vs_bos)
+
+all_pitches <- bind_rows(wc25, reg, wc26) |>
+  mutate(game_label = factor(game_label, levels = names(GAME_COLORS)))
+
+cu26 <- filter(wc26, pitch_type == "CU")
+message(sprintf("2026 WC G1 curveball: %d swings, %d whiffs (MLB.com: 16, 8)",
+                sum(cu26$swing), sum(cu26$whiff)))
+
+usage <- all_pitches |>
+  count(game_label, pitch_type) |>
+  group_by(game_label) |> mutate(pct = n / sum(n)) |> ungroup()
+write_csv(usage, file.path(OUT_DIR, "table_pitch_usage.csv"))
+
+arsenal <- reg |>
+  group_by(pitch_type) |>
+  summarise(pitches = n(), velo = mean(release_speed, na.rm = TRUE),
+            spin = mean(release_spin_rate, na.rm = TRUE),
+            ivb_in = mean(ivb_in, na.rm = TRUE), hb_in = mean(hb_in, na.rm = TRUE),
+            extension = mean(release_extension, na.rm = TRUE),
+            vaa = mean(vaa, na.rm = TRUE), whiff_rate = sum(whiff) / sum(swing),
+            .groups = "drop")
+write_csv(arsenal, file.path(OUT_DIR, "table_2026_arsenal.csv"))
+
+gamelog <- reg |>
+  group_by(game_pk, game_date, opponent) |>
+  summarise(pitches = n(), cu = sum(pitch_type == "CU"), .groups = "drop") |>
+  mutate(date = as.Date(game_date), cu_pct = cu / pitches)
+season_cu_rate <- mean(reg$pitch_type == "CU")
+
+# ---- 3. Visuals ---------------------------------------------------------------
+
+# V1. Pitch-mix dumbbell
+v1_dat <- usage |>
+  filter(pitch_type %in% c("FF", "SI", "FC", "CU")) |>
+  select(game_label, pitch_type, pct) |>
+  pivot_wider(names_from = game_label, values_from = pct, values_fill = 0) |>
+  mutate(label = sprintf("%+.1f pts", 100 * (`2026 WC Game 1` - `2026 Regular Season`)),
+         pitch_name = factor(PITCH_NAMES[as.character(pitch_type)],
+                             levels = rev(PITCH_NAMES[c("FF", "FC", "SI", "CU")])))
+pct_of <- function(g, p) 100 * v1_dat[[g]][v1_dat$pitch_type == p]
+v1 <- ggplot(v1_dat, aes(y = pitch_name)) +
+  geom_segment(aes(x = `2026 Regular Season`, xend = `2026 WC Game 1`, yend = pitch_name),
+               linewidth = 2.2, color = "grey80") +
+  geom_point(aes(x = `2025 WC Game 3`, color = "2025 WC Game 3"), size = 3.5, shape = 18) +
+  geom_point(aes(x = `2026 Regular Season`, color = "2026 Regular Season"), size = 4.5) +
+  geom_point(aes(x = `2026 WC Game 1`, color = "2026 WC Game 1"), size = 4.5) +
+  geom_text(aes(x = 0.66, label = label), hjust = 0, fontface = "bold", size = 4) +
+  annotate("text", x = 0.66, y = 4.45, label = "RS to WC G1", hjust = 0,
+           size = 3.2, color = "grey40") +
+  scale_x_continuous(labels = percent, breaks = seq(0, 0.6, 0.1),
+                     limits = c(0, 0.75), expand = c(0, 0.01)) +
+  scale_color_manual(values = GAME_COLORS) +
+  labs(title = "Schlittler flipped his pitch mix against Boston",
+       subtitle = sprintf("Curveballs replaced cutters and sinkers, not four-seamers: CU %.1f%% to %.1f%%, FF %.1f%% to %.1f%%",
+                          pct_of("2026 Regular Season", "CU"), pct_of("2026 WC Game 1", "CU"),
+                          pct_of("2026 Regular Season", "FF"), pct_of("2026 WC Game 1", "FF")),
+       x = "Share of pitches", y = NULL,
+       caption = sprintf("%s | 2026 RS n = %s; WC G1 n = %d; 2025 WC G3 n = %d",
+                         SRC, comma(nrow(reg)), nrow(wc26), nrow(wc25))) +
+  theme_portfolio()
+save_plot(v1, "01_pitch_mix_dumbbell.png", h = 5)
+
+# V2. Curveball share by start across 2026
+v2_dat <- gamelog |>
+  mutate(type = "Regular season") |>
+  bind_rows(tibble(date = as.Date("2026-09-29"), opponent = "BOS",
+                   cu_pct = mean(wc26$pitch_type == "CU"), type = "AL Wild Card Game 1"))
+v2 <- ggplot(v2_dat, aes(date, cu_pct)) +
+  geom_hline(yintercept = season_cu_rate, linetype = "dashed", color = "grey50") +
+  annotate("text", x = as.Date("2026-05-12"), y = season_cu_rate + 0.008,
+           label = sprintf("Season rate %.1f%%", 100 * season_cu_rate),
+           hjust = 0, size = 3.4, color = "grey35") +
+  geom_smooth(data = filter(v2_dat, type == "Regular season"), method = "loess",
+              formula = y ~ x, se = FALSE, color = "grey70", linewidth = 0.8, span = 0.6) +
+  geom_line(data = filter(v2_dat, type == "Regular season"),
+            color = PITCH_COLORS["CU"], alpha = 0.5) +
+  geom_point(aes(shape = type, size = type), color = PITCH_COLORS["CU"]) +
+  geom_point(data = filter(v2_dat, opponent == "BOS"), shape = 21, size = 5.5,
+             stroke = 1.1, color = "#BD3039", fill = NA) +
+  geom_text_repel(data = filter(v2_dat, opponent == "BOS"),
+                  aes(label = ifelse(type == "Regular season",
+                                     paste0("vs BOS ", format(date, "%m/%d")),
+                                     sprintf("WC G1 vs BOS: %.1f%%", 100 * cu_pct))),
+                  size = 3.2, nudge_y = 0.03, color = "#BD3039", seed = 1) +
+  scale_shape_manual(values = c("Regular season" = 16, "AL Wild Card Game 1" = 17)) +
+  scale_size_manual(values = c("Regular season" = 2.4, "AL Wild Card Game 1" = 5)) +
+  scale_y_continuous(labels = percent, limits = c(0, 0.32)) +
+  scale_x_date(date_labels = "%b", date_breaks = "1 month") +
+  labs(title = "The curveball was trending up, but nothing like this",
+       subtitle = "Curveball share by start, 2026. Red rings = starts vs. Boston.",
+       x = NULL, y = "Curveball share of pitches", caption = SRC) +
+  theme_portfolio()
+save_plot(v2, "02_curveball_usage_by_start.png", h = 5.5)
+
+# V3. Every start vs Boston: pitch mix and results
+bos_mix <- vs_bos |>
+  group_by(game_date, start_label) |>
+  mutate(pitches = n()) |>
+  group_by(game_date, start_label, pitches, pitch_type) |>
+  summarise(n = n(), .groups = "drop") |>
+  mutate(pct = n / pitches,
+         start_label = factor(start_label, levels = unique(start_label[order(game_date)])))
+bos_line <- vs_bos |>
+  group_by(game_date, start_label) |>
+  summarise(pitches = n(), k = sum(events %in% c("strikeout", "strikeout_double_play")),
+            whiffs = sum(whiff), runs = sum(post_bat_score - bat_score, na.rm = TRUE),
+            cu_pct = mean(pitch_type == "CU"), .groups = "drop")
+write_csv(bos_line, file.path(OUT_DIR, "table_every_start_vs_bos.csv"))
+v3 <- ggplot(bos_mix, aes(start_label, pct, fill = pitch_type)) +
+  geom_col(width = 0.72, color = "white", linewidth = 0.3) +
+  geom_text(data = filter(bos_mix, pitch_type == "CU", pct >= 0.03),
+            aes(label = percent(pct, 1)), position = position_stack(vjust = 0.5),
+            fontface = "bold", size = 3.4) +
+  geom_text(data = distinct(bos_mix, start_label, pitches),
+            aes(start_label, 1.04, label = paste0(pitches, " P")), inherit.aes = FALSE,
+            size = 3, color = "grey40") +
+  scale_fill_manual(values = PITCH_COLORS, labels = PITCH_NAMES) +
+  scale_y_continuous(labels = percent) +
+  labs(title = "Boston had seen five versions of Schlittler. None looked like Game 1.",
+       subtitle = "Pitch mix in every start vs. the Red Sox. Gold labels = curveball share.",
+       x = NULL, y = "Share of pitches", caption = SRC) +
+  theme_portfolio()
+save_plot(v3, "03_every_start_vs_boston.png", w = 10, h = 6)
+
+# V4. Count-state pitch selection
+v4_dat <- all_pitches |>
+  filter(game_label != "2025 WC Game 3") |>
+  count(game_label, count_state, pitch_type) |>
+  group_by(game_label, count_state) |>
+  mutate(pct = n / sum(n), total = sum(n)) |> ungroup()
+v4 <- ggplot(v4_dat, aes(game_label, pct, fill = pitch_type)) +
+  geom_col(width = 0.7, color = "white", linewidth = 0.3) +
+  geom_text(data = filter(v4_dat, pitch_type == "CU", pct >= 0.04),
+            aes(label = percent(pct, 1)), position = position_stack(vjust = 0.5),
+            fontface = "bold", size = 3.4) +
+  geom_text(data = distinct(v4_dat, game_label, count_state, total),
+            aes(game_label, 1.04, label = paste0("n=", total)),
+            inherit.aes = FALSE, size = 3, color = "grey40") +
+  facet_wrap(~count_state, nrow = 1) +
+  scale_fill_manual(values = PITCH_COLORS, labels = PITCH_NAMES) +
+  scale_y_continuous(labels = percent, breaks = seq(0, 1, .25)) +
+  scale_x_discrete(labels = c("2026 RS", "WC G1")) +
+  labs(title = "The curveball showed up in counts where Boston expected heat",
+       subtitle = "Pitch selection by count state. Gold labels = curveball share.",
+       x = NULL, y = "Share of pitches", caption = SRC) +
+  theme_portfolio()
+save_plot(v4, "04_count_state_pitch_selection.png", w = 11, h = 6)
+
+# V5. Curveball share by time through the order
+v5_dat <- all_pitches |>
+  filter(game_label != "2025 WC Game 3") |>
+  group_by(game_label, tto) |>
+  summarise(n = n(), cu_pct = mean(pitch_type == "CU"),
+            cu_swings = sum(swing & pitch_type == "CU"),
+            cu_whiffs = sum(whiff & pitch_type == "CU"), .groups = "drop")
+write_csv(v5_dat, file.path(OUT_DIR, "table_curveball_by_tto.csv"))
+v5 <- ggplot(v5_dat, aes(tto, cu_pct, color = game_label, group = game_label)) +
+  geom_line(linewidth = 1.2) + geom_point(size = 4) +
+  geom_text(aes(label = paste0(percent(cu_pct, 1), "\n(n=", n, ")")),
+            vjust = -0.6, size = 3.2, show.legend = FALSE, lineheight = 0.9) +
+  scale_color_manual(values = GAME_COLORS) +
+  scale_y_continuous(labels = percent, limits = c(0, 0.42)) +
+  labs(title = "Times through the order: the curveball load stayed high",
+       subtitle = "Curveball share by time through the order", x = NULL,
+       y = "Curveball share", caption = SRC) +
+  theme_portfolio()
+save_plot(v5, "05_curveball_by_times_through_order.png", w = 8, h = 5.5)
+
+# V6. Curveball location heat maps (catcher's view)
+zone <- data.frame(x = c(-0.83, 0.83, 0.83, -0.83, -0.83),
+                   z = c(rep(mean(reg$sz_bot, na.rm = TRUE), 2),
+                         rep(mean(reg$sz_top, na.rm = TRUE), 2),
+                         mean(reg$sz_bot, na.rm = TRUE)))
+v6_dat <- all_pitches |>
+  filter(pitch_type == "CU", game_label != "2025 WC Game 3") |>
+  mutate(panel = ifelse(game_label == "2026 WC Game 1",
+                        sprintf("2026 WC Game 1 vs BOS (n = %d)", nrow(cu26)),
+                        sprintf("2026 regular season (n = %d)", sum(reg$pitch_type == "CU"))),
+         outcome = case_when(whiff ~ "Whiff", called_strike ~ "Called strike",
+                             swing ~ "Foul / in play", TRUE ~ "Ball"))
+v6 <- ggplot(v6_dat, aes(plate_x, plate_z)) +
+  stat_density_2d(aes(fill = after_stat(level)), geom = "polygon",
+                  alpha = 0.75, bins = 9, h = c(1.1, 1.1)) +
+  scale_fill_gradient(low = "#FFF4DE", high = "#B35C00", guide = "none") +
+  geom_path(data = zone, aes(x, z), linewidth = 0.9) +
+  geom_point(data = filter(v6_dat, game_label == "2026 WC Game 1"),
+             aes(shape = outcome), size = 2.6) +
+  scale_shape_manual(values = c("Whiff" = 8, "Called strike" = 15,
+                                "Foul / in play" = 1, "Ball" = 4)) +
+  facet_wrap(~panel) +
+  coord_fixed(xlim = c(-2.2, 2.2), ylim = c(-1, 4.5)) +
+  labs(title = "Where the curveball went",
+       subtitle = "Curveball location density, catcher's view. Symbols show each WC Game 1 curveball result.",
+       x = "Horizontal location (ft)", y = "Height (ft)", caption = SRC) +
+  theme_portfolio()
+save_plot(v6, "06_curveball_location_heatmaps.png")
+
+v6b <- ggplot(filter(wc26, pitch_type %in% c("FF", "CU")),
+              aes(plate_x, plate_z, color = pitch_type)) +
+  geom_path(data = zone, aes(x, z), inherit.aes = FALSE, linewidth = 0.9) +
+  geom_point(size = 2.8, alpha = 0.85) +
+  scale_color_manual(values = PITCH_COLORS, labels = PITCH_NAMES) +
+  coord_fixed(xlim = c(-2.2, 2.2), ylim = c(-1, 4.8)) +
+  labs(title = "Fastball up, curveball down",
+       subtitle = "Every 4-seamer and curveball in 2026 WC Game 1, catcher's view",
+       x = "Horizontal location (ft)", y = "Height (ft)", caption = SRC) +
+  theme_portfolio()
+save_plot(v6b, "06b_fastball_up_curve_down.png", w = 6.5, h = 7)
+
+# V7. Movement profile
+v7 <- ggplot(wc26, aes(hb_in, ivb_in, color = pitch_type)) +
+  geom_hline(yintercept = 0, color = "grey70") + geom_vline(xintercept = 0, color = "grey70") +
+  geom_point(alpha = 0.6, size = 2.3) +
+  geom_point(data = arsenal, shape = 21, size = 7, stroke = 1.4, fill = NA) +
+  geom_label_repel(data = arsenal, aes(label = sprintf("%s avg: %.1f mph", pitch_type, velo)),
+                   size = 3.2, nudge_x = 6, nudge_y = -3, box.padding = 0.8,
+                   min.segment.length = 0, seed = 2, show.legend = FALSE,
+                   fill = "white", label.size = 0.2) +
+  scale_color_manual(values = PITCH_COLORS, labels = PITCH_NAMES) +
+  coord_fixed(xlim = c(-20, 25), ylim = c(-20, 25)) +
+  labs(title = "Two pitches, opposite ends of the chart",
+       subtitle = "Induced vertical break vs. horizontal break. Dots = WC G1 pitches; rings = 2026 season averages.",
+       x = "Horizontal break (in, + = arm side)", y = "Induced vertical break (in)",
+       caption = SRC) +
+  theme_portfolio()
+save_plot(v7, "07_movement_profile.png", w = 8, h = 8)
+
+# V8. Release point and approach angle
+v8a <- ggplot(filter(wc26, pitch_type %in% c("FF", "CU")),
+              aes(release_pos_x, release_pos_z, color = pitch_type)) +
+  geom_point(size = 2.5, alpha = 0.8) + stat_ellipse(linewidth = 1) +
+  scale_color_manual(values = PITCH_COLORS, labels = PITCH_NAMES) +
+  coord_fixed(xlim = c(-2.6, -1.2), ylim = c(5.5, 6.5)) +
+  labs(title = "Nearby release points (2026 WC G1)", x = "Release side (ft)",
+       y = "Release height (ft)") +
+  theme_portfolio()
+v8b <- all_pitches |>
+  filter(pitch_type %in% c("FF", "CU")) |>
+  ggplot(aes(vaa, fill = pitch_type)) +
+  geom_density(alpha = 0.7, color = NA) +
+  facet_wrap(~game_label, ncol = 1) +
+  scale_fill_manual(values = PITCH_COLORS, labels = PITCH_NAMES) +
+  labs(title = "Very different arrival angles", x = "Vertical approach angle (deg)", y = NULL) +
+  theme_portfolio() + theme(axis.text.y = element_blank())
+v8 <- (v8a | v8b) + plot_annotation(
+  title = "How the curveball separates from the fastball",
+  subtitle = "The curveball leaves his hand about 3 inches higher and closer to his body, then arrives about 5 degrees steeper",
+  caption = SRC, theme = theme_portfolio())
+save_plot(v8, "08_release_and_approach_angle.png", w = 11, h = 7)
+
+# V9. Results by pitch, both Wild Card starts
+v9_dat <- all_pitches |>
+  filter(game_label != "2026 Regular Season", pitch_type %in% c("FF", "SI", "FC", "CU")) |>
+  group_by(game_label, pitch_type) |>
+  summarise(pitches = n(), swings = sum(swing), whiffs = sum(whiff),
+            csw = sum(csw), .groups = "drop") |>
+  mutate(whiff_rate = ifelse(swings > 0, whiffs / swings, NA), csw_rate = csw / pitches)
+write_csv(v9_dat, file.path(OUT_DIR, "table_results_by_pitch_wc_starts.csv"))
+v9 <- v9_dat |>
+  pivot_longer(c(whiff_rate, csw_rate), names_to = "metric") |>
+  mutate(metric = recode(metric, whiff_rate = "Whiff rate (per swing)",
+                         csw_rate = "CSW rate (called + swinging strikes)")) |>
+  ggplot(aes(pitch_type, value, fill = game_label)) +
+  geom_col(position = position_dodge(0.75), width = 0.7) +
+  geom_text(aes(label = percent(value, 1)), position = position_dodge(0.75),
+            vjust = -0.4, size = 3) +
+  facet_wrap(~metric) +
+  scale_fill_manual(values = GAME_COLORS) +
+  scale_x_discrete(labels = PITCH_NAMES) +
+  scale_y_continuous(labels = percent, limits = c(0, 0.7)) +
+  labs(title = "Two dominant starts, two different weapons",
+       subtitle = "2025: fastball-driven (96 of 107 pitches). 2026: the curveball did the damage.",
+       x = NULL, y = NULL, caption = SRC) +
+  theme_portfolio()
+save_plot(v9, "09_results_by_pitch_wc_starts.png", w = 11, h = 5.5)
+
+# V10. FanGraphs Stuff+
+v10_dat <- fg_stuff |>
+  filter(model == "Stuff+") |>
+  pivot_longer(c(FF, SI, FC, SL, CU), names_to = "pitch_type", values_to = "stuff_plus") |>
+  mutate(pitch_type = factor(pitch_type, levels = c("FF", "SI", "FC", "SL", "CU")),
+         season = factor(season))
+v10 <- ggplot(v10_dat, aes(pitch_type, stuff_plus, fill = season)) +
+  geom_hline(yintercept = 100, linetype = "dashed") +
+  geom_col(position = position_dodge(0.75), width = 0.7) +
+  geom_text(aes(label = stuff_plus), position = position_dodge(0.75), vjust = -0.4, size = 3.4) +
+  annotate("text", x = 0.55, y = 101.5, label = "League average = 100", hjust = 0, size = 3) +
+  scale_fill_manual(values = c("2025" = "#8C8C8C", "2026" = "#0C2340")) +
+  scale_x_discrete(labels = PITCH_NAMES) +
+  coord_cartesian(ylim = c(80, 130)) +
+  labs(title = "Stuff+: an above-average curveball he barely threw",
+       subtitle = "FanGraphs Stuff+ by pitch. Overall: 110 (2025) to 113 (2026).",
+       x = NULL, y = "Stuff+", caption = "Data: FanGraphs Stuff+") +
+  theme_portfolio()
+save_plot(v10, "10_fangraphs_stuff_plus.png", w = 8, h = 5.5)
+
+# ---- 4. Model A: what should Boston have expected? ---------------------------
+# Multinomial logistic regression of pitch type on count, batter hand, time
+# through the order and the previous pitch in the at-bat, trained on his 2026
+# regular season. Applied to WC Game 1 it gives the pitch mix a data-driven
+# advance scouting report would have predicted.
+model_vars <- c("count", "stand", "tto", "prev_pitch")
+prep_model <- function(d, ref = NULL) {
+  d <- d |> filter(pitch_type %in% c("FF", "SI", "FC", "CU")) |>
+    mutate(pitch_type = droplevels(pitch_type),
+           prev_pitch = ifelse(prev_pitch %in% c("FF", "SI", "FC", "CU", "none"),
+                               prev_pitch, "other"))
+  for (v in model_vars) d[[v]] <- factor(d[[v]], levels = if (is.null(ref)) sort(unique(d[[v]])) else levels(ref[[v]]))
+  d
+}
+train <- prep_model(reg)
+test  <- prep_model(wc26, train)
+fit_mn <- function(d) nnet::multinom(pitch_type ~ count + stand + tto + prev_pitch,
+                                     data = d, trace = FALSE, maxit = 500)
+mod   <- fit_mn(train)
+probs <- predict(mod, newdata = test, type = "probs")
+
+expected <- tibble(pitch_type = colnames(probs), expected = colSums(probs)) |>
+  left_join(count(test, pitch_type, name = "actual") |>
+              mutate(pitch_type = as.character(pitch_type)), by = "pitch_type") |>
+  mutate(actual = coalesce(actual, 0L))
+write_csv(expected, file.path(OUT_DIR, "model_a_expected_vs_actual.csv"))
+
+surprisal <- function(p, actual) -log2(p[cbind(seq_along(actual), match(actual, colnames(p)))])
+folds <- sample(rep(1:5, length.out = n_distinct(train$game_pk)))
+names(folds) <- unique(train$game_pk)                 # fold by game, not by pitch
+cv_surp <- unlist(lapply(1:5, function(k) {
+  is_test <- folds[as.character(train$game_pk)] == k
+  m <- fit_mn(train[!is_test, ])
+  p <- predict(m, newdata = train[is_test, ], type = "probs")
+  surprisal(p, as.character(train$pitch_type[is_test]))
+}))
+wc_surp <- surprisal(probs, as.character(test$pitch_type))
+model_a_summary <- tibble(
+  sample = c("2026 regular season (5-fold CV by game)", "2026 WC Game 1"),
+  mean_surprisal_bits = c(mean(cv_surp), mean(wc_surp)),
+  expected_curveballs = c(NA, sum(probs[, "CU"])),
+  actual_curveballs = c(NA, sum(test$pitch_type == "CU")))
+write_csv(model_a_summary, file.path(OUT_DIR, "model_a_surprisal_summary.csv"))
+print(model_a_summary)
+
+vA1 <- expected |>
+  pivot_longer(c(expected, actual)) |>
+  mutate(name = factor(name, c("expected", "actual"),
+                       c("Model expectation (from 2026 tendencies)", "Actually thrown"))) |>
+  ggplot(aes(factor(pitch_type, levels = c("FF", "FC", "SI", "CU")), value, fill = name)) +
+  geom_col(position = position_dodge(0.75), width = 0.7) +
+  geom_text(aes(label = round(value, 1)), position = position_dodge(0.75), vjust = -0.4) +
+  scale_fill_manual(values = c("#BBBBBB", "#E69F00")) +
+  scale_x_discrete(labels = PITCH_NAMES) +
+  labs(title = sprintf("A scouting model expected ~%.0f curveballs. He threw %d.",
+                       sum(probs[, "CU"]), sum(test$pitch_type == "CU")),
+       subtitle = sprintf("Multinomial model (count, batter hand, time through order, previous pitch) trained on %s regular-season pitches",
+                          comma(nrow(train))),
+       x = NULL, y = "Pitches in WC Game 1", caption = SRC) +
+  theme_portfolio()
+save_plot(vA1, "11_model_expected_vs_actual.png", w = 9.5, h = 5.5)
+
+vA2_dat <- test |>
+  mutate(pitch_seq = row_number(), cum_expected = cumsum(probs[, "CU"]),
+         cum_actual = cumsum(pitch_type == "CU"))
+vA2 <- ggplot(vA2_dat, aes(pitch_seq)) +
+  geom_step(aes(y = cum_actual, color = "Actual curveballs"), linewidth = 1.3) +
+  geom_line(aes(y = cum_expected, color = "Expected from 2026 tendencies"),
+            linewidth = 1.1, linetype = "dashed") +
+  geom_vline(data = vA2_dat |> group_by(tto) |> slice(1) |> ungroup() |> filter(pitch_seq > 1),
+             aes(xintercept = pitch_seq), color = "grey60", linetype = "dotted") +
+  scale_color_manual(values = c("Actual curveballs" = "#E69F00",
+                                "Expected from 2026 tendencies" = "#0C2340")) +
+  labs(title = "The surprise built from the first inning",
+       subtitle = "Cumulative curveballs, actual vs. model expectation (dotted lines = new trip through the order)",
+       x = "Pitch number", y = "Cumulative curveballs", caption = SRC) +
+  theme_portfolio()
+save_plot(vA2, "12_model_cumulative_surprise.png", w = 9, h = 5.5)
+
+# ---- 5. Model B: pitch-mix entropy --------------------------------------------
+entropy <- function(x) { p <- prop.table(table(x)); p <- p[p > 0]; -sum(p * log2(p)) }
+four <- filter(all_pitches, pitch_type %in% c("FF", "SI", "FC", "CU"))
+ent <- bind_rows(
+  four |> group_by(game_label, count_state) |>
+    summarise(entropy_bits = entropy(as.character(pitch_type)), n = n(), .groups = "drop"),
+  four |> group_by(game_label) |>
+    summarise(entropy_bits = entropy(as.character(pitch_type)), n = n()) |>
+    mutate(count_state = "All counts"))
+write_csv(ent, file.path(OUT_DIR, "model_b_entropy.csv"))
+vB <- ent |>
+  mutate(count_state = factor(count_state, c("All counts", levels(all_pitches$count_state)))) |>
+  ggplot(aes(count_state, entropy_bits, fill = game_label)) +
+  geom_col(position = position_dodge(0.8), width = 0.75) +
+  geom_text(aes(label = sprintf("%.2f", entropy_bits)), position = position_dodge(0.8),
+            vjust = -0.4, size = 3) +
+  geom_hline(yintercept = 2, linetype = "dashed", color = "grey50") +
+  annotate("text", x = 0.5, y = 2.06, label = "Max for 4 pitch types (2 bits)",
+           hjust = 0, size = 3, color = "grey40") +
+  scale_fill_manual(values = GAME_COLORS) +
+  scale_y_continuous(limits = c(0, 2.2)) +
+  labs(title = "Narrower mix, bigger surprise",
+       subtitle = paste0("Shannon entropy of pitch selection (higher = more varied). WC G1 was LESS varied (mostly 4-seam + curve);\n",
+                         sprintf("the surprise came from breaking his tendencies: Model A surprisal rose from %.2f to %.2f bits per pitch.",
+                                 model_a_summary$mean_surprisal_bits[1], model_a_summary$mean_surprisal_bits[2])),
+       x = NULL, y = "Entropy (bits)", caption = SRC) +
+  theme_portfolio()
+save_plot(vB, "13_pitch_mix_entropy.png", w = 10, h = 5.5)
+
+# ---- 6. Model C: custom whiff-based Stuff model (optional) ------------------
+# Random forest on every swing in a league-wide Statcast sample, predicting
+# whiff probability from physical traits only (velocity, movement, spin,
+# extension, release, and differences from the pitcher's primary fastball).
+# Scaled so league average = 100 and 1 SD = 10. A transparent stand-in for
+# proprietary Stuff+ models, not a replica.
+if (RUN_CUSTOM_STUFF_MODEL) {
+  if (!requireNamespace("ranger", quietly = TRUE))
+    install.packages("ranger", repos = "https://cloud.r-project.org")
+  savant_day <- function(d) paste0(
+    "https://baseballsavant.mlb.com/statcast_search/csv?all=true&type=details",
+    "&player_type=pitcher&hfGT=R%7C&hfSea=", substr(d, 1, 4), "%7C",
+    "&game_date_gt=", d, "&game_date_lt=", d)
+  league_file <- Sys.getenv("SCHLITTLER_LEAGUE_FILE", file.path(OUT_DIR, "league_statcast_sample.csv"))
+  if (!file.exists(league_file)) {
+    days <- as.character(seq(as.Date(LEAGUE_WINDOW[1]), as.Date(LEAGUE_WINDOW[2]), by = "day"))
+    league <- map_dfr(days, function(d) {
+      message("downloading ", d); Sys.sleep(1)
+      x <- tryCatch(read_csv(savant_day(d), show_col_types = FALSE, guess_max = 5000),
+                    error = function(e) NULL)
+      if (is.null(x)) NULL else select(x, any_of(c("pitcher", "p_throws", "pitch_type",
+        "release_speed", "release_spin_rate", "pfx_x", "pfx_z", "release_extension",
+        "release_pos_x", "release_pos_z", "description")))
+    })
+    write_csv(league, league_file)
+  }
+  league <- read_csv(league_file, show_col_types = FALSE)
+
+  prep_stuff <- function(d) {
+    d |>
+      mutate(pitch_type = as.character(pitch_type)) |>
+      filter(!is.na(pitch_type), !is.na(release_speed), !is.na(pfx_z), !is.na(release_spin_rate),
+             pitch_type %in% c("FF", "SI", "FC", "CU", "SL", "ST", "CH", "FS", "KC", "SV")) |>
+      mutate(hand = ifelse(p_throws == "L", -1, 1), hb = -pfx_x * 12 * hand,
+             ivb = pfx_z * 12, rel_x = release_pos_x * hand) |>
+      group_by(pitcher) |>
+      mutate(fb_type = names(which.max(table(c(pitch_type[pitch_type %in% c("FF", "SI")], "FF")))),
+             fb_velo = mean(release_speed[pitch_type == first(fb_type)], na.rm = TRUE),
+             fb_ivb  = mean(ivb[pitch_type == first(fb_type)], na.rm = TRUE),
+             fb_hb   = mean(hb[pitch_type == first(fb_type)], na.rm = TRUE)) |>
+      ungroup() |>
+      mutate(d_velo = release_speed - fb_velo, d_ivb = ivb - fb_ivb, d_hb = hb - fb_hb)
+  }
+  feats <- c("release_speed", "release_spin_rate", "hb", "ivb", "release_extension",
+             "rel_x", "release_pos_z", "d_velo", "d_ivb", "d_hb")
+  lg <- prep_stuff(league) |>
+    filter(description %in% SWINGS) |>
+    mutate(whiff = factor(description %in% WHIFFS, levels = c(FALSE, TRUE))) |>
+    drop_na(all_of(feats))
+  rf <- ranger::ranger(whiff ~ ., data = select(lg, whiff, all_of(feats)),
+                       probability = TRUE, num.trees = 400, min.node.size = 50,
+                       importance = "impurity", seed = 2026)
+  oob <- rf$predictions[, "TRUE"]; mu <- mean(oob); sdv <- sd(oob)
+
+  scored <- bind_rows(wc25, reg, wc26) |>
+    group_by(game_label) |> group_modify(~ prep_stuff(.x)) |> ungroup() |>
+    drop_na(all_of(feats))
+  scored$stuff_score <- 100 + 10 * (predict(rf, data = scored)$predictions[, "TRUE"] - mu) / sdv
+  stuff_tab <- scored |>
+    group_by(game_label, pitch_type) |>
+    summarise(n = n(), custom_stuff = mean(stuff_score), .groups = "drop") |>
+    filter(pitch_type %in% c("FF", "SI", "FC", "CU"))
+  write_csv(stuff_tab, file.path(OUT_DIR, "model_c_custom_stuff_by_pitch.csv"))
+  imp <- sort(rf$variable.importance, decreasing = TRUE)
+  write_csv(tibble(feature = names(imp), importance = imp),
+            file.path(OUT_DIR, "model_c_feature_importance.csv"))
+
+  vC <- ggplot(stuff_tab, aes(factor(pitch_type, c("FF", "FC", "SI", "CU")), custom_stuff,
+                              fill = factor(game_label, names(GAME_COLORS)))) +
+    geom_hline(yintercept = 100, linetype = "dashed") +
+    geom_col(position = position_dodge(0.8), width = 0.75) +
+    geom_text(aes(label = round(custom_stuff)), position = position_dodge(0.8), vjust = -0.4) +
+    scale_fill_manual(values = GAME_COLORS) +
+    scale_x_discrete(labels = PITCH_NAMES) +
+    coord_cartesian(ylim = c(70, max(130, max(stuff_tab$custom_stuff) + 5))) +
+    labs(title = "Custom whiff-based Stuff model",
+         subtitle = sprintf("Random forest on %s league swings (%s to %s). 100 = league average, 10 = 1 SD.",
+                            comma(nrow(lg)), LEAGUE_WINDOW[1], LEAGUE_WINDOW[2]),
+         x = NULL, y = "Custom Stuff score", caption = SRC) +
+    theme_portfolio()
+  save_plot(vC, "14_custom_stuff_model.png", w = 9, h = 5.5)
+}
+
+message("Done. Figures and tables are in ./", OUT_DIR)
+```
+
